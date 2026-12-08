@@ -1,36 +1,25 @@
 package xpfw
 
 import (
-	"context"
 	"sort"
 	"sync"
 	"time"
 )
 
-// Failover for pinned landings. A rule that carries a fallback has had this
-// entry node pinned to a landing of its own; the monitor here decides whether
-// that landing is usable, and pick sends new connections to the fallback while
-// it is not.
-//
-// Everything runs on the node. The panel only learns about it from heartbeats,
-// so failover keeps working while the panel is unreachable.
+// A pinned landing is preferred until real connection attempts repeatedly fail.
+// Once down, the next connection after a cooldown can try it again. There are
+// no periodic or extra connections for health checks.
 const (
-	failoverProbeInterval = 5 * time.Second
-	failoverDialTimeout   = 3 * time.Second
-	// failoverThreshold consecutive failures mark a landing down, and the same
-	// number of consecutive successes mark it up again. With the probe interval
-	// that is roughly 15 seconds either way; failed user connections count too,
-	// so a landing that dies under load is caught sooner.
-	failoverThreshold = 3
-	// failoverEventCap bounds the events kept for a panel that is not acking
-	// them, e.g. while it is offline. The oldest are dropped first.
-	failoverEventCap = 100
+	failoverDialTimeout = 3 * time.Second
+	failoverRetryDelay  = 15 * time.Second
+	failoverThreshold   = 3
+	failoverEventCap    = 100
 )
 
 type pinnedTarget struct {
 	down    bool
 	fails   int
-	oks     int
+	retryAt time.Time
 	since   time.Time
 	lastErr string
 	rules   []int
@@ -66,9 +55,6 @@ var (
 	pinnedTargets  = make(map[string]*pinnedTarget)
 	failoverEvents []FailoverEvent
 	failoverSeq    uint64
-	// probing holds the landings with a probe in flight, so a burst of failed
-	// user dials asks for one probe rather than one each.
-	probing = make(map[string]bool)
 )
 
 // setPinnedTargets makes the monitor watch exactly the pinned landings of rules.
@@ -77,13 +63,10 @@ var (
 func setPinnedTargets(rules []Rule) {
 	next := make(map[string][]int)
 	for _, r := range rules {
-		if !r.Enabled || len(r.Fallback) == 0 {
+		if !r.Enabled || !hasDistinctFallback(r.Dest, r.Fallback) {
 			continue
 		}
 		for _, d := range r.Dest {
-			if isLoopback(d) {
-				continue
-			}
 			next[d] = append(next[d], r.ID)
 		}
 	}
@@ -111,34 +94,19 @@ func failoverIsDown(addr string) bool {
 	return t != nil && t.down
 }
 
-// failoverSuspect is how a failed user connection is reported: it probes the
-// landing now instead of waiting for the next round. Only probes decide that a
-// landing is down, because that decision closes every connection on it.
-func failoverSuspect(addr string) {
+// claimPinnedRetry allows one real connection to retry a down target after the
+// cooldown. Other concurrent connections keep using the fallback.
+func claimPinnedRetry(addr string, now time.Time) bool {
 	failoverMu.Lock()
-	_, watched := pinnedTargets[addr]
-	if !watched || probing[addr] {
-		failoverMu.Unlock()
-		return
+	defer failoverMu.Unlock()
+	t := pinnedTargets[addr]
+	if t == nil || !t.down || now.Before(t.retryAt) {
+		return false
 	}
-	probing[addr] = true
-	failoverMu.Unlock()
-	go probePinnedTarget(addr)
+	t.retryAt = now.Add(failoverRetryDelay)
+	return true
 }
 
-func probePinnedTarget(addr string) {
-	conn, err := dialBackendWithDNSCache("tcp", addr, failoverDialTimeout)
-	if conn != nil {
-		conn.Close()
-	}
-	failoverMu.Lock()
-	delete(probing, addr)
-	failoverMu.Unlock()
-	failoverObserve(addr, err)
-}
-
-// failoverObserve feeds one attempt to reach a pinned landing: a probe's result,
-// or a user connection that got through. err nil is a success.
 func failoverObserve(addr string, err error) {
 	failoverMu.Lock()
 	t := pinnedTargets[addr]
@@ -146,45 +114,35 @@ func failoverObserve(addr string, err error) {
 		failoverMu.Unlock()
 		return
 	}
-	var transition *FailoverEvent
 	now := time.Now()
+	var transition *FailoverEvent
 	if err == nil {
 		t.fails = 0
 		if t.down {
-			t.oks++
-			if t.oks >= failoverThreshold {
-				t.down, t.oks, t.since = false, 0, now
-				transition = appendFailoverEventLocked(addr, t, false, now)
-			}
+			t.down, t.since = false, now
+			transition = appendFailoverEventLocked(addr, t, false, now)
 		}
 	} else {
-		t.oks = 0
 		t.lastErr = err.Error()
-		if !t.down {
+		if t.down {
+			t.retryAt = now.Add(failoverRetryDelay)
+		} else {
 			t.fails++
 			if t.fails >= failoverThreshold {
-				t.down, t.fails, t.since = true, 0, now
+				t.down, t.since = true, now
+				t.retryAt = now.Add(failoverRetryDelay)
 				transition = appendFailoverEventLocked(addr, t, true, now)
 			}
 		}
 	}
 	failoverMu.Unlock()
-
 	if transition == nil {
 		return
 	}
 	if transition.Down {
-		// Switch at once: the connections still on the landing are closed so
-		// their clients reconnect to the fallback now, rather than after the idle
-		// timeout on a landing that no longer answers.
-		closed := closePinnedConnsTo(addr)
-		log.Warnf("[Failover] pinned landing %s is down (rules %v): new connections use the fallback, %d connection(s) closed: %s",
-			addr, transition.RuleIDs, closed, transition.Error)
+		log.Warnf("[Failover] landing %s failed recent user dials (rules %v): new connections prefer fallback: %s", addr, transition.RuleIDs, transition.Error)
 	} else {
-		// Connections already on the fallback are left where they are: they work,
-		// and closing them would make a landing that flaps cost users a
-		// disconnect every time it comes back.
-		log.Infof("[Failover] pinned landing %s is back (rules %v): new connections use it again", addr, transition.RuleIDs)
+		log.Infof("[Failover] landing %s accepted a user dial again (rules %v)", addr, transition.RuleIDs)
 	}
 }
 
@@ -253,45 +211,4 @@ func ackFailoverEvents(upTo uint64) {
 		}
 	}
 	failoverEvents = kept
-}
-
-func failoverLoop(ctx context.Context) {
-	ticker := time.NewTicker(failoverProbeInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			probePinnedTargets()
-		}
-	}
-}
-
-// probePinnedTargets checks every pinned landing once, in parallel, and waits
-// for all of them so rounds never overlap: a probe is bounded by
-// failoverDialTimeout, which is shorter than the interval.
-func probePinnedTargets() {
-	failoverMu.Lock()
-	addrs := make([]string, 0, len(pinnedTargets))
-	for addr := range pinnedTargets {
-		// One already in flight, prompted by a failed user dial, counts for this
-		// round; a second would count the same outage twice.
-		if probing[addr] {
-			continue
-		}
-		probing[addr] = true
-		addrs = append(addrs, addr)
-	}
-	failoverMu.Unlock()
-
-	var wg sync.WaitGroup
-	for _, addr := range addrs {
-		wg.Add(1)
-		go func(addr string) {
-			defer wg.Done()
-			probePinnedTarget(addr)
-		}(addr)
-	}
-	wg.Wait()
 }

@@ -334,7 +334,7 @@ func relayBench(b *testing.B, chunk int, useProxy bool) {
 		if useProxy {
 			done := make(chan struct{}, 1)
 			var ctr atomic.Uint64
-			proxyWithIdleTimeout(be, cl, done, idleTimeout, newSessionActivity(transferTimeout), "c->b", &byteSink{conn: &ctr})
+			proxyWithIdleTimeout(be, cl, done, idleTimeout, newSessionActivity(), "c->b", &byteSink{conn: &ctr})
 		} else {
 			buf := make([]byte, 32*1024)
 			io.CopyBuffer(be, cl, buf)

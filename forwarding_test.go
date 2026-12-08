@@ -394,7 +394,8 @@ func TestPinnedLandingFallsBackOnDial(t *testing.T) {
 	def := bannerBackend(t, "default")
 	port := freePort(t)
 	r := portRule(1, port, deadAddr(t))
-	r.Fallback = []string{def}
+	r.Fallback = []string{r.Dest[0], deadAddr(t), def}
+	r.LBStrategy = LBFirstOnly
 	if err := applyRules([]Rule{r}, 1); err != nil {
 		t.Fatalf("applyRules: %v", err)
 	}
@@ -418,10 +419,8 @@ func TestPinnedLandingFallsBackOnDial(t *testing.T) {
 	}
 }
 
-// TestFailoverStateMachine covers the monitor: three failures mark a landing
-// down and close what is still on it, new connections then go straight to the
-// fallback, three successes bring it back without touching connections on the
-// fallback, and each transition is reported until acknowledged.
+// Consecutive real dial failures move new connections to the fallback. A
+// successful real retry restores the landing while existing connections drain.
 func TestFailoverStateMachine(t *testing.T) {
 	withTestDB(t)
 	resetForwarding(t)
@@ -479,8 +478,8 @@ func TestFailoverStateMachine(t *testing.T) {
 		t.Fatal("not marked down after consecutive failures")
 	}
 
-	if _, err := onLandingPeer.Write([]byte("x")); err == nil {
-		t.Error("the connection on the landing was not closed when it went down")
+	if !connStillRouted(landingConn) {
+		t.Error("a failed dial should not invalidate an established connection")
 	}
 	if backend, via := entry.pick(); backend != def || !via {
 		t.Errorf("pick while down = (%q, %v), want the fallback", backend, via)
@@ -494,9 +493,14 @@ func TestFailoverStateMachine(t *testing.T) {
 		t.Errorf("down event = %+v, want rule 5 and the dial error", rep.Events[0])
 	}
 
-	for i := 0; i < failoverThreshold; i++ {
-		failoverObserve(landing, nil)
+	if claimPinnedRetry(landing, time.Now()) {
+		t.Fatal("an immediate retry was allowed during the cooldown")
 	}
+	retryTime := time.Now().Add(failoverRetryDelay)
+	if !claimPinnedRetry(landing, retryTime) || claimPinnedRetry(landing, retryTime) {
+		t.Fatal("exactly one real connection should retry after the cooldown")
+	}
+	failoverObserve(landing, nil)
 	if failoverIsDown(landing) {
 		t.Fatal("still down after consecutive successes")
 	}
@@ -702,58 +706,34 @@ func TestUnguardedPanelKeepsOldBehaviour(t *testing.T) {
 	}
 }
 
-// TestConnectionPinnedAfterItWasMadeFollowsFailover: a connection made before
-// its rule pinned this entry sits on the landing all the same, and must be
-// closed when the landing goes down.
-func TestConnectionPinnedAfterItWasMadeFollowsFailover(t *testing.T) {
-	withTestDB(t)
+// A primary that becomes unavailable must not prevent retrying a second
+// backup, even when the first backup was preferred when the connection began.
+func TestPassiveFailoverRetriesAllBackupTargets(t *testing.T) {
 	resetForwarding(t)
-
-	const landing = "192.0.2.30:443"
-	onLanding, peer := net.Pipe()
-	defer peer.Close()
-	up, upPeer := net.Pipe()
-	defer upPeer.Close()
-	c := &trackedConn{kind: connKindSNI, sni: "late.example.com", ruleID: 8, backend: landing, client: onLanding, upstream: up}
-	activeConnsMu.Lock()
-	activeConns[c] = struct{}{}
-	activeConnsMu.Unlock()
-
-	pinned := sniRule(8, "late.example.com", landing)
-	pinned.Fallback = []string{"192.0.2.31:443"}
-	if err := applyRules([]Rule{pinned}, 2); err != nil {
-		t.Fatalf("applyRules: %v", err)
+	primary := deadAddr(t)
+	unreachableBackup := deadAddr(t)
+	workingBackup := bannerBackend(t, "backup")
+	rule := sniRule(1, "backup.example.test", primary)
+	rule.Fallback = []string{primary, unreachableBackup, workingBackup}
+	setPinnedTargets([]Rule{rule})
+	entry := &sniRouteEntry{ruleID: rule.ID, dests: rule.Dest, fallback: rule.Fallback, strategy: LBFirstOnly}
+	for i := 0; i < failoverThreshold+1; i++ {
+		first, via := entry.pick()
+		conn, chosen, usedBackup, err := dialPicked(entry, first, via)
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		conn.Close()
+		if chosen != workingBackup || !usedBackup {
+			t.Fatalf("dial %d chose %q, want %q", i, chosen, workingBackup)
+		}
 	}
-	for i := 0; i < failoverThreshold; i++ {
-		failoverObserve(landing, errors.New("timeout"))
+	if !failoverIsDown(primary) {
+		t.Error("real dial failures did not move the primary into cooldown")
 	}
-	if _, err := peer.Write([]byte("x")); err == nil {
-		t.Error("a connection made before the rule was pinned stayed on the landing after it went down")
+	if (&sniRouteEntry{dests: []string{"EXAMPLE.TEST:443"}, fallback: []string{"example.test.:0443"}}).pinned() {
+		t.Error("an equivalent primary address was treated as a backup")
 	}
-}
-
-// TestUserDialFailuresDoNotMarkDown: failed user connections prompt a probe but
-// cannot on their own mark a landing down, since that closes every connection
-// on it.
-func TestUserDialFailuresDoNotMarkDown(t *testing.T) {
-	resetForwarding(t)
-	const landing = "192.0.2.40:443"
-	r := sniRule(1, "u.example.com", landing)
-	r.Fallback = []string{"192.0.2.41:443"}
-	setPinnedTargets([]Rule{r})
-
-	failoverMu.Lock()
-	probing[landing] = true // a probe is already in flight
-	failoverMu.Unlock()
-	for i := 0; i < 10; i++ {
-		failoverSuspect(landing)
-	}
-	if failoverIsDown(landing) {
-		t.Error("user dial failures alone marked the landing down")
-	}
-	failoverMu.Lock()
-	delete(probing, landing)
-	failoverMu.Unlock()
 }
 
 // TestActiveConnCountIsReported: the heartbeat carries how many connections are
@@ -927,49 +907,42 @@ func TestDeadTargetIsSkipped(t *testing.T) {
 	}
 }
 
-// TestHealthCheckIgnoresUnprobedTarget: a target with no probe result yet used
-// to count as 0ms and win outright.
-func TestHealthCheckIgnoresUnprobedTarget(t *testing.T) {
-	probeCacheMu.Lock()
-	prev := probeCache
-	probeCache = map[string]*probeState{
-		"a:1": {lastMS: 40, probed: true},
-		"b:1": {},
-	}
-	probeCacheMu.Unlock()
-	t.Cleanup(func() {
-		probeCacheMu.Lock()
-		probeCache = prev
-		probeCacheMu.Unlock()
-	})
+func TestBackendChoiceUsesRecentUserDials(t *testing.T) {
+	observeBackend("a:1", time.Now().Add(-40*time.Millisecond), nil)
+	t.Cleanup(func() { pruneBackendStatus(nil) })
 	if got := selectBackend([]string{"b:1", "a:1"}, LBHealthCheck, nil); got != "a:1" {
-		t.Errorf("health_check chose %q, want the probed target", got)
+		t.Errorf("health_check chose %q, want the recently reachable target", got)
 	}
-	// A user connection that failed takes the target out until it probes well.
-	markProbeFailed("a:1")
-	probeCacheMu.Lock()
-	failed := probeCache["a:1"].lastMS
-	probeCacheMu.Unlock()
-	if failed != -1 {
-		t.Errorf("after a failed dial lastMS = %d, want -1", failed)
+	observeBackend("a:1", time.Now(), errors.New("connection refused"))
+	if got := selectBackend([]string{"a:1", "b:1"}, LBHealthCheck, nil); got != "b:1" {
+		t.Errorf("health_check chose %q ahead of an untried target after a failed dial", got)
 	}
 }
 
-// TestDNSKeepsLastGoodAnswer: a failed refresh used to throw the working
-// addresses away with it.
-func TestDNSKeepsLastGoodAnswer(t *testing.T) {
+func TestDNSStaleAnswerExpiry(t *testing.T) {
 	const host = "stale-test.invalid"
-	dnsCacheMu.Lock()
-	dnsCache[host] = &dnsCacheEntry{ips: []string{"192.0.2.55"}, expiresAt: time.Now().Add(-time.Second)}
-	dnsCacheMu.Unlock()
+	now := time.Now()
+	put := func(lastOK time.Time) {
+		dnsCacheMu.Lock()
+		dnsCache[host] = &dnsCacheEntry{ips: []string{"192.0.2.55"}, expiresAt: now.Add(-time.Second), lastOK: lastOK}
+		dnsCacheMu.Unlock()
+	}
 	t.Cleanup(func() {
 		dnsCacheMu.Lock()
 		delete(dnsCache, host)
 		dnsCacheMu.Unlock()
 	})
-	ips, err := resolveHostCached(host)
-	if err != nil || len(ips) != 1 || ips[0] != "192.0.2.55" {
-		t.Errorf("after a failed refresh = (%v, %v), want the previous address", ips, err)
+	transient := &net.DNSError{IsTimeout: true}
+	put(now.Add(-dnsStaleMaxAge + time.Second))
+	if got := cachedDNSAfterFailure(host, transient, now); len(got) != 1 || got[0] != "192.0.2.55" {
+		t.Fatalf("temporary error did not reuse the previous answer: %v", got)
+	}
+	if got := cachedDNSAfterFailure(host, transient, now.Add(2*time.Second)); len(got) != 0 {
+		t.Errorf("expired address remained usable after another refresh failure: %v", got)
+	}
+	put(now.Add(-time.Minute))
+	if got := cachedDNSAfterFailure(host, &net.DNSError{IsNotFound: true}, now); len(got) != 0 {
+		t.Errorf("missing DNS name kept an old address: %v", got)
 	}
 }
 

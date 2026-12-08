@@ -45,13 +45,13 @@ var (
 
 // trackConn registers c and returns the function that forgets it. The checks
 // after registering close the window between dialling and registering: a config
-// push or a failover that lands in it has already swept the table without
+// push that lands in it has already swept the table without
 // seeing c, and would otherwise leave it where it no longer belongs.
 func trackConn(c *trackedConn) func() {
 	activeConnsMu.Lock()
 	activeConns[c] = struct{}{}
 	activeConnsMu.Unlock()
-	if !connStillRouted(c) || onDownPinnedLanding(c) {
+	if !connStillRouted(c) {
 		c.close()
 	}
 	return func() {
@@ -131,30 +131,6 @@ func connStillRouted(c *trackedConn) bool {
 	return routeAllows(entry, c)
 }
 
-// onPinnedLanding reports whether c is on a landing its rule currently pins
-// this entry to. Asked of the current route rather than recorded at dial time:
-// a connection made before the rule was pinned is on the landing just the same,
-// and has to go when the landing does.
-func onPinnedLanding(c *trackedConn) bool {
-	if c.viaFallback {
-		return false
-	}
-	entry := currentRoute(c)
-	if !entry.pinned() {
-		return false
-	}
-	for _, d := range entry.dests {
-		if d == c.backend {
-			return true
-		}
-	}
-	return false
-}
-
-func onDownPinnedLanding(c *trackedConn) bool {
-	return failoverIsDown(c.backend) && onPinnedLanding(c)
-}
-
 func routeAllows(e *sniRouteEntry, c *trackedConn) bool {
 	if e == nil {
 		return false
@@ -172,20 +148,4 @@ func routeAllows(e *sniRouteEntry, c *trackedConn) bool {
 		}
 	}
 	return false
-}
-
-// closePinnedConnsTo closes the connections still on a pinned landing that has
-// just been marked down. Left alone they would sit until the idle timeout on a
-// landing that stopped answering; closed, their clients reconnect and land on
-// the fallback. Connections of rules that merely share the address without
-// being pinned to it are not this monitor's business.
-func closePinnedConnsTo(addr string) int {
-	n := 0
-	for _, c := range snapshotConns() {
-		if c.backend == addr && onPinnedLanding(c) {
-			c.close()
-			n++
-		}
-	}
-	return n
 }

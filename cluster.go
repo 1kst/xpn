@@ -196,28 +196,7 @@ type RuleCounter struct {
 	DialFail uint64 `json:"dial_fail"`
 }
 
-type probeState struct {
-	failCount int
-	nextProbe time.Time
-	lastMS    int
-	// probed is whether lastMS holds a result yet.
-	probed bool
-}
-
-// markProbeFailed records that a user connection could not reach dest, so
-// health_check stops choosing it until the next successful probe.
-func markProbeFailed(dest string) {
-	probeCacheMu.Lock()
-	if state, ok := probeCache[dest]; ok {
-		state.lastMS = -1
-		state.probed = true
-	}
-	probeCacheMu.Unlock()
-}
-
 var (
-	probeCache   = make(map[string]*probeState)
-	probeCacheMu sync.Mutex
 	metricsMu    sync.Mutex
 	lastNetIn    uint64
 	lastNetOut   uint64
@@ -955,8 +934,6 @@ func heartbeatLoop() {
 	}
 	panelConfigMu.RUnlock()
 
-	go startProbingLoop()
-
 	// The first beat runs here rather than in a goroutine of its own, so it can
 	// never overlap the ticker's: two beats at once could both act on the same
 	// instruction.
@@ -967,55 +944,6 @@ func heartbeatLoop() {
 
 	for range ticker.C {
 		sendHeartbeat()
-	}
-}
-
-func startProbingLoop() {
-	go runProbing()
-
-	ticker := time.NewTicker(60 * time.Second)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		runProbing()
-	}
-}
-
-func runProbing() {
-	rules, err := getAllRules()
-	if err != nil {
-		return
-	}
-
-	active := make(map[string]struct{})
-	for _, rule := range rules {
-		if !rule.Enabled {
-			continue
-		}
-		// The fallback is probed too, so the panel can show the latency of where
-		// a pinned entry would fail over to.
-		for _, dest := range append(append([]string(nil), rule.Dest...), rule.Fallback...) {
-			if _, seen := active[dest]; seen {
-				continue
-			}
-			active[dest] = struct{}{}
-			go probeTarget(dest)
-		}
-	}
-	pruneProbeCache(active)
-}
-
-// pruneProbeCache drops entries for targets no longer referenced by an enabled
-// rule. Without it the cache only ever grows, and every heartbeat keeps
-// reporting latency for destinations that were deleted long ago — on a
-// long-running node that inflates the heartbeat payload indefinitely.
-func pruneProbeCache(active map[string]struct{}) {
-	probeCacheMu.Lock()
-	defer probeCacheMu.Unlock()
-	for target := range probeCache {
-		if _, ok := active[target]; !ok {
-			delete(probeCache, target)
-		}
 	}
 }
 
@@ -1115,58 +1043,6 @@ func countedNIC(name string) bool {
 	return true
 }
 
-func probeTarget(target string) {
-	probeCacheMu.Lock()
-	state, exists := probeCache[target]
-	if !exists {
-		state = &probeState{}
-		probeCache[target] = state
-	}
-
-	if time.Now().Before(state.nextProbe) {
-		probeCacheMu.Unlock()
-		log.Debugf("[Probe] %s skipping due to cooldown", target)
-		return
-	}
-	probeCacheMu.Unlock()
-
-	start := time.Now()
-	conn, err := net.DialTimeout("tcp", target, 5*time.Second)
-	latency := int(time.Since(start).Milliseconds())
-
-	if conn != nil {
-		conn.Close()
-	}
-
-	// Logged after the lock is released: health_check reads this cache on every
-	// connection, and a log write that blocks must not stall them.
-	probeCacheMu.Lock()
-	state.probed = true
-	var fails int
-	if err != nil {
-		state.failCount++
-		state.lastMS = -1
-		fails = state.failCount
-		if state.failCount >= 3 {
-			state.nextProbe = time.Now().Add(30 * time.Second)
-		}
-	} else {
-		state.failCount = 0
-		state.lastMS = latency
-		state.nextProbe = time.Time{}
-	}
-	probeCacheMu.Unlock()
-
-	if err != nil {
-		log.Warnf("[Probe] %s failed (%d/3): %v", target, fails, err)
-		if fails >= 3 {
-			log.Errorf("[Probe] %s triggered circuit breaker, 30s cooldown", target)
-		}
-	} else {
-		log.Infof("[Probe] %s success: %dms", target, latency)
-	}
-}
-
 func sendHeartbeat() {
 	panelConfigMu.RLock()
 	panelURL := panelConfig.PanelURL
@@ -1178,15 +1054,6 @@ func sendHeartbeat() {
 	currentVersion := configVersionCounter
 	configVersionMu.Unlock()
 
-	statusData := make(map[string]int)
-	probeCacheMu.Lock()
-	for target, state := range probeCache {
-		if state.probed {
-			statusData[target] = state.lastMS
-		}
-	}
-	probeCacheMu.Unlock()
-
 	req := HeartbeatRequest{
 		NodeID:        nodeID,
 		IPv4:          getCachedPublicIP(4),
@@ -1194,7 +1061,7 @@ func sendHeartbeat() {
 		ConfigVersion: currentVersion,
 		NodeVersion:   NodeVersion,
 		Arch:          runtime.GOARCH,
-		StatusData:    statusData,
+		StatusData:    recentBackendStatus(time.Now()),
 		System:        collectSystemMetrics(),
 		Traffic:       collectTrafficCounters(),
 		ActiveConns:   activeConnCount(),
@@ -1219,7 +1086,7 @@ func sendHeartbeat() {
 		req.UpdateAt = at
 	}
 
-	log.Infof("[Heartbeat] sending... (version: %d, targets: %d)", currentVersion, len(statusData))
+	log.Infof("[Heartbeat] sending... (version: %d)", currentVersion)
 
 	body, _ := json.Marshal(req)
 	httpReq, err := http.NewRequest("POST", panelURL+"/api/node/heartbeat", bytes.NewReader(body))
@@ -1530,8 +1397,6 @@ func applyConfigFromPanel(configResp ConfigResponse) {
 		log.Infof("[Sync] SNI listen address changed: %q -> %q, restarting listener...", oldSNIListen, configResp.Config.SNIListen)
 		go restartSNIListener(configResp.Config.SNIListen)
 	}
-
-	go runProbing()
 }
 
 func applyRules(rules []Rule, configVersion int) error {
@@ -1613,6 +1478,7 @@ func applyRules(rules []Rule, configVersion int) error {
 		return err
 	}
 	setPinnedTargets(rules)
+	pruneBackendStatus(rules)
 	if n := dropStaleConnections(); n > 0 {
 		log.Infof("[Sync] closed %d connection(s) whose backend the new config moved away from", n)
 	}

@@ -34,10 +34,10 @@ const (
 	handshakeTimeout   = 8 * time.Second
 	backendDialTimeout = 6 * time.Second
 	idleTimeout        = 3 * time.Minute
-	transferTimeout    = 2 * time.Hour
 	// dnsStaleTTL is how long a name keeps its last good addresses when a refresh
 	// fails, before the next attempt.
 	dnsStaleTTL      = 30 * time.Second
+	dnsStaleMaxAge   = 5 * time.Minute
 	dnsCacheTTL      = 60 * time.Second
 	dnsNegativeTTL   = 5 * time.Second
 	dnsLookupTimeout = 2 * time.Second
@@ -60,7 +60,7 @@ func DefaultBinaryURL() string {
 
 var (
 	PanelVersion = "v1.0"
-	NodeVersion  = "v1.1.22"
+	NodeVersion  = "v1.1.23"
 )
 
 func binaryURLForVersion(version string) string {
@@ -133,7 +133,7 @@ type sniRouteEntry struct {
 // pinned reports whether dests is a landing this entry node was pinned to, with
 // fallback to use while it is down.
 func (e *sniRouteEntry) pinned() bool {
-	return e != nil && len(e.fallback) > 0
+	return e != nil && hasDistinctFallback(e.dests, e.fallback)
 }
 
 // pick chooses the backend for a new connection, and whether it is the
@@ -225,8 +225,7 @@ func counterFor(ruleID int) *ruleCounters {
 }
 
 // isLoopback reports whether a destination is a loopback address, which is
-// never probed and never counted: whether it answers depends entirely on which
-// host the rule happens to be applied to.
+// excluded from fleet reachability counters because it depends on the local host.
 func isLoopback(dest string) bool {
 	host := strings.TrimSpace(dest)
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -280,6 +279,7 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 	nextIdx   int
 	negative  bool
+	lastOK    time.Time
 }
 
 var (
@@ -462,7 +462,6 @@ func Run(forcedMode string) {
 		if rules, err := getAllRules(); err == nil {
 			setPinnedTargets(rules)
 		}
-		go failoverLoop(ctx)
 
 		go startNode(panelURL, token, nodeID, pullInterval)
 
@@ -1124,7 +1123,6 @@ func handleSNIConn(client net.Conn, ctx context.Context) {
 		if counters != nil && destEverReachable(backend) {
 			counters.dialFail.Add(1)
 		}
-		noteDialResult(backend, false)
 		// Keyed by backend so one broken destination does not hide another, and so a
 		// node whose default_backend refuses every unmatched connection reports it
 		// once a minute with a count instead of once per connection.
@@ -1133,11 +1131,10 @@ func handleSNIConn(client net.Conn, ctx context.Context) {
 		}
 		return
 	}
-	noteDialResult(backend, true)
 	defer backendConn.Close()
 
-	// Registered so a config push or a failover can close this connection when
-	// the backend it is on is no longer where its traffic belongs.
+	// A rule change can retire an established connection when the current rule
+	// no longer allows its backend.
 	untrack := trackConn(&trackedConn{
 		kind:        connKindSNI,
 		sni:         normalizeSNI(sni),
@@ -1149,9 +1146,6 @@ func handleSNIConn(client net.Conn, ctx context.Context) {
 	})
 	defer untrack()
 
-	// The absolute cap now lives in sessionActivity. Setting it on the conns
-	// here had no effect: proxyWithIdleTimeout resets the read/write deadlines
-	// on every pass, so this deadline was always overwritten before it fired.
 	_ = client.SetDeadline(time.Time{})
 	_ = backendConn.SetDeadline(time.Time{})
 
@@ -1207,7 +1201,7 @@ func relayPair(client, backendConn net.Conn, ruleUp, ruleDown *atomic.Uint64, ct
 	var connUp, connDown atomic.Uint64
 	upSink := &byteSink{conn: &connUp, rule: ruleUp}
 	downSink := &byteSink{conn: &connDown, rule: ruleDown}
-	activity := newSessionActivity(transferTimeout)
+	activity := newSessionActivity()
 	done := make(chan struct{}, 2)
 	go proxyWithIdleTimeout(backendConn, client, done, idleTimeout, activity, "c->b", upSink)
 	go proxyWithIdleTimeout(client, backendConn, done, idleTimeout, activity, "b->c", downSink)
@@ -1260,70 +1254,6 @@ func lookupSNIRoute(sni string) (*sniRouteEntry, bool) {
 		return entry, true
 	}
 	return nil, false
-}
-
-// dialPicked connects to the backend pick chose. When that is the landing this
-// entry was pinned to and it does not answer within failoverDialTimeout, the
-// connection goes to the rule's fallback instead: the first users to hit a
-// landing that has just died see a short delay rather than a failure. The failed
-// attempt prompts an immediate probe but does not itself count toward marking
-// the landing down, since that closes every connection on it and a burst of
-// user dials can fail for reasons that say nothing about the landing.
-func dialPicked(entry *sniRouteEntry, backend string, viaFallback bool) (net.Conn, string, bool, error) {
-	onPinned := entry.pinned() && !viaFallback
-	timeout := backendDialTimeout
-	if onPinned {
-		timeout = failoverDialTimeout
-	}
-	conn, err := dialBackendWithDNSCache("tcp", backend, timeout)
-	if !onPinned {
-		if err == nil || entry == nil || viaFallback || len(entry.dests) < 2 {
-			return conn, backend, viaFallback, err
-		}
-		// One more target before giving up: with several targets a dead one used
-		// to fail its whole share of connections until something noticed, and
-		// health_check kept choosing it for up to a probe interval.
-		markProbeFailed(backend)
-		alt := alternativeDest(entry.dests, backend)
-		if alt == "" {
-			return conn, backend, viaFallback, err
-		}
-		noteDialResult(backend, false)
-		if n, ok := throttledLog("retry:" + backend); ok {
-			log.WithFields(throttledFields(logrus.Fields{"backend": backend, "retry": alt, "err": err}, n)).Warn("backend unreachable, trying another target of the rule")
-		}
-		conn, err = dialBackendWithDNSCache("tcp", alt, backendDialTimeout)
-		return conn, alt, false, err
-	}
-	if err == nil {
-		// Only probes move a landing between up and down, in both directions: a
-		// landing that fails half its connections must still be caught by the
-		// probes, which user successes resetting the count would prevent.
-		return conn, backend, false, nil
-	}
-	noteDialResult(backend, false)
-	failoverSuspect(backend)
-	fallback := selectBackend(entry.fallback, entry.strategy, &entry.counter)
-	if n, ok := throttledLog("pinfail:" + backend); ok {
-		log.WithFields(throttledFields(logrus.Fields{"landing": backend, "fallback": fallback, "err": err}, n)).Warn("pinned landing unreachable, using fallback")
-	}
-	conn, err = dialBackendWithDNSCache("tcp", fallback, backendDialTimeout)
-	return conn, fallback, true, err
-}
-
-// alternativeDest is the target after failed in dests, wrapping round.
-func alternativeDest(dests []string, failed string) string {
-	for i, d := range dests {
-		if d == failed {
-			for j := 1; j < len(dests); j++ {
-				if alt := dests[(i+j)%len(dests)]; alt != failed {
-					return alt
-				}
-			}
-			return ""
-		}
-	}
-	return ""
 }
 
 // noteSNIMiss books a connection that reached no rule against the reason it did
@@ -1406,7 +1336,7 @@ func rebuildSniRouteCacheFromDB() error {
 	return nil
 }
 
-func resolveHostCached(host string) ([]string, error) {
+func resolveHostCached(ctx context.Context, host string) ([]string, error) {
 	host = normalizeHost(host)
 	if host == "" {
 		return nil, errors.New("empty host")
@@ -1429,27 +1359,16 @@ func resolveHostCached(host string) ([]string, error) {
 	}
 	dnsCacheMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), dnsLookupTimeout)
+	lookupCtx, cancel := context.WithTimeout(ctx, dnsLookupTimeout)
 	defer cancel()
-	ipAddrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ipAddrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
 	if err != nil {
-		dnsCacheMu.Lock()
-		if old, ok := dnsCache[host]; ok && !old.negative && len(old.ips) > 0 {
-			// Serve the last good answer rather than none: a resolver hiccup at
-			// the moment the entry expired used to fail every connection to the
-			// name, and failover probes with it, which could mark a pinned
-			// landing down that had never stopped answering.
-			old.expiresAt = time.Now().Add(dnsStaleTTL)
-			ordered := rotateIPs(old.ips, old.nextIdx)
-			old.nextIdx = (old.nextIdx + 1) % len(old.ips)
-			dnsCacheMu.Unlock()
-			if n, ok := throttledLog("dnsstale:" + host); ok {
-				log.WithFields(throttledFields(logrus.Fields{"host": host, "err": err}, n)).Warn("dns refresh failed, still using the previous addresses")
-			}
-			return ordered, nil
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		dnsCache[host] = &dnsCacheEntry{negative: true, expiresAt: time.Now().Add(dnsNegativeTTL)}
-		dnsCacheMu.Unlock()
+		if ips := cachedDNSAfterFailure(host, err, time.Now()); len(ips) > 0 {
+			return ips, nil
+		}
 		return nil, err
 	}
 	if len(ipAddrs) == 0 {
@@ -1480,12 +1399,38 @@ func resolveHostCached(host string) ([]string, error) {
 	}
 
 	dnsCacheMu.Lock()
-	dnsCache[host] = &dnsCacheEntry{
-		ips:       ips,
-		expiresAt: time.Now().Add(dnsCacheTTL),
-	}
+	resolvedAt := time.Now()
+	dnsCache[host] = &dnsCacheEntry{ips: ips, expiresAt: resolvedAt.Add(dnsCacheTTL), lastOK: resolvedAt}
 	dnsCacheMu.Unlock()
 	return ips, nil
+}
+
+// Transient DNS failures reuse a previously good answer for a bounded time.
+// A name explicitly reported missing stops routing to its old addresses.
+func cachedDNSAfterFailure(host string, err error, now time.Time) []string {
+	dnsCacheMu.Lock()
+	defer dnsCacheMu.Unlock()
+	old := dnsCache[host]
+	if old != nil && !old.negative && len(old.ips) > 0 {
+		if now.Before(old.expiresAt) {
+			// Another connection refreshed this host while our lookup was running.
+			return rotateIPs(old.ips, old.nextIdx)
+		}
+		var dnsErr *net.DNSError
+		missing := errors.As(err, &dnsErr) && dnsErr.IsNotFound
+		limit := old.lastOK.Add(dnsStaleMaxAge)
+		if !missing && now.Before(limit) {
+			old.expiresAt = now.Add(dnsStaleTTL)
+			if limit.Before(old.expiresAt) {
+				old.expiresAt = limit
+			}
+			ordered := rotateIPs(old.ips, old.nextIdx)
+			old.nextIdx = (old.nextIdx + 1) % len(old.ips)
+			return ordered
+		}
+	}
+	dnsCache[host] = &dnsCacheEntry{negative: true, expiresAt: now.Add(dnsNegativeTTL)}
+	return nil
 }
 
 func rotateIPs(ips []string, start int) []string {
@@ -1507,12 +1452,14 @@ func dialBackendWithDNSCache(network, target string, timeout time.Duration) (net
 	if err != nil {
 		return net.DialTimeout(network, target, timeout)
 	}
-	ips, err := resolveHostCached(host)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	ips, err := resolveHostCached(ctx, host)
 	if err != nil {
 		return nil, err
 	}
 
-	deadline := time.Now().Add(timeout)
+	deadline, _ := ctx.Deadline()
 	var lastErr error
 	for i, ip := range ips {
 		remaining := time.Until(deadline)
@@ -1820,13 +1767,11 @@ func handlePortForward(client net.Conn, port int, route *sniRouteEntry, ctx cont
 		if counters != nil && destEverReachable(backend) {
 			counters.dialFail.Add(1)
 		}
-		noteDialResult(backend, false)
 		if n, ok := throttledLog("dialport:" + backend); ok {
 			log.WithFields(throttledFields(logrus.Fields{"client": clientAddr, "backend": backend, "err": err}, n)).Error("dial backend failed")
 		}
 		return
 	}
-	noteDialResult(backend, true)
 	defer backendConn.Close()
 
 	untrack := trackConn(&trackedConn{
@@ -1894,25 +1839,10 @@ func selectBackend(dests []string, strategy string, counter *uint64) string {
 		return dests[0]
 
 	case LBHealthCheck:
-		probeCacheMu.Lock()
-		best := ""
-		bestMS := -1
-		for _, dest := range dests {
-			state, ok := probeCache[dest]
-			// A target not probed yet has no latency, not a latency of zero; it
-			// used to win outright until its first probe finished.
-			if ok && state.probed && state.lastMS >= 0 {
-				if best == "" || state.lastMS < bestMS {
-					best = dest
-					bestMS = state.lastMS
-				}
-			}
-		}
-		probeCacheMu.Unlock()
-		if best != "" {
+		if best := preferredBackend(dests, time.Now()); best != "" {
 			return best
 		}
-		return dests[0]
+		return selectBackend(dests, LBRoundRobin, counter)
 
 	default:
 		return dests[0]
@@ -1952,16 +1882,14 @@ var halfCloseIdle = 30 * time.Second
 // idle timer reflects the connection as a whole.
 type sessionActivity struct {
 	lastActive atomic.Int64 // unix nanoseconds
-	deadline   time.Time    // absolute cap for the whole session
 	// halfClosed is set once one direction has finished; the other then goes by
 	// halfCloseIdle instead of the full idle timeout.
 	halfClosed atomic.Bool
 }
 
-func newSessionActivity(total time.Duration) *sessionActivity {
-	now := time.Now()
-	s := &sessionActivity{deadline: now.Add(total)}
-	s.touchAt(now)
+func newSessionActivity() *sessionActivity {
+	s := &sessionActivity{}
+	s.touchAt(time.Now())
 	return s
 }
 
@@ -1980,8 +1908,7 @@ func (s *sessionActivity) idleLimit(timeout time.Duration) time.Duration {
 	return timeout
 }
 
-// proxyWithIdleTimeout relays src into dst until the connection as a whole goes
-// idle or exceeds its total lifetime.
+// proxyWithIdleTimeout relays src into dst until the connection goes idle.
 //
 // Idleness is tracked per connection, not per direction. Judging each direction
 // on its own meant a long download — where the client sends nothing but ACKs for
@@ -2032,10 +1959,6 @@ func proxyWithIdleTimeout(dst, src net.Conn, done chan<- struct{}, timeout time.
 	var readDL, writeDL time.Time
 	now := time.Now()
 	for {
-		if !activity.deadline.IsZero() && !now.Before(activity.deadline) {
-			log.Debugf("proxy %s closed: exceeded total transfer timeout", direction)
-			return
-		}
 		last := activity.last()
 		limit := activity.idleLimit(timeout)
 		if now.Sub(last) >= limit {
@@ -2044,9 +1967,6 @@ func proxyWithIdleTimeout(dst, src net.Conn, done chan<- struct{}, timeout time.
 		}
 
 		wake := last.Add(limit)
-		if !activity.deadline.IsZero() && activity.deadline.Before(wake) {
-			wake = activity.deadline
-		}
 		if readDL.IsZero() || wake.Before(readDL) || wake.Sub(readDL) > time.Second {
 			readDL = wake
 			_ = src.SetReadDeadline(wake)
